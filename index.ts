@@ -59,12 +59,21 @@ function escapeForPrompt(text: string): string {
   );
 }
 
-type MemorySnippet = { path: string; snippet: string; score: number; source: string };
+type MemoryResult = {
+  path: string;
+  startLine: number;
+  endLine: number;
+  score: number;
+  snippet: string;
+  source?: string;
+};
 
-function formatMemoriesBlock(memories: MemorySnippet[], showScore: boolean): string {
-  const lines = memories.map((m, i) => {
+function formatMemoriesBlock(results: MemoryResult[], showScore: boolean): string {
+  const lines = results.map((m, i) => {
+    const source = m.path.split("/").pop() ?? m.path;
+    const range = m.startLine === m.endLine ? `${m.startLine}` : `${m.startLine}-${m.endLine}`;
     const scoreTag = showScore ? ` [similarity: ${Math.round(m.score * 100)}%]` : "";
-    return `${i + 1}. [${m.source}:${m.path}]${scoreTag} ${escapeForPrompt(m.snippet.trim())}`;
+    return `${i + 1}. [${source}:${range}]${scoreTag} ${escapeForPrompt(m.snippet.trim())}`;
   });
   return [
     "<relevant-memories>",
@@ -141,7 +150,6 @@ async function writeCaptureFile(memoryDir: string, text: string): Promise<boolea
     }
     return true;
   } catch (err: unknown) {
-
     if ((err as { code?: string }).code === "EEXIST") return false;
     throw err;
   }
@@ -179,32 +187,38 @@ const memoryAutoRecallPlugin = {
 
   register(api: OpenClawPluginApi) {
     const cfg = parseConfig(api.pluginConfig);
+    // Resolve the openclaw binary path. Supports OPENCLAW_BINARY env override.
+    const openclawBinary = process.env.OPENCLAW_BINARY ?? "openclaw";
 
-    api.on("before_prompt_build", async (event, ctx) => {
+    api.on("before_prompt_build", async (event) => {
       if (!event.prompt || event.prompt.length < cfg.minPromptLength) return;
 
       if (event.prompt.includes("<relevant-memories>")) return;
 
       try {
-        const tool = api.runtime.tools.createMemorySearchTool({
-          config: api.config,
-          agentSessionKey: ctx.sessionKey,
-        });
-        if (!tool) return;
+        // Truncate the query to avoid excessively long CLI arguments.
+        const query = event.prompt.substring(0, 2000);
 
-        const result = await tool.execute("auto-recall", {
-          query: event.prompt,
-          maxResults: cfg.maxResults,
-          minScore: cfg.minScore,
-        });
+        const { stdout } = await api.runtime.system.runCommandWithTimeout(
+          [
+            openclawBinary,
+            "memory",
+            "search",
+            "--json",
+            "--max-results",
+            String(cfg.maxResults),
+            "--min-score",
+            String(cfg.minScore),
+            "--query",
+            query,
+          ],
+          { timeoutMs: 10_000 },
+        );
 
-        const textBlock = result?.content?.find(
-          (b: { type: string }) => b.type === "text",
-        ) as { text?: string } | undefined;
-        if (!textBlock?.text) return;
+        if (!stdout?.trim()) return;
 
-        const data = JSON.parse(textBlock.text) as {
-          results?: MemorySnippet[];
+        const data = JSON.parse(stdout) as {
+          results?: MemoryResult[];
           disabled?: boolean;
         };
         if (data.disabled || !data.results || data.results.length === 0) return;
