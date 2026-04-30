@@ -13,6 +13,7 @@ import { createHash } from "crypto";
 import fs from "fs/promises";
 import path from "path";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
+import { getActiveMemorySearchManager } from "openclaw/plugin-sdk/memory-host-search";
 
 type AutoRecallConfig = {
   maxResults: number;
@@ -147,6 +148,14 @@ async function writeCaptureFile(memoryDir: string, text: string): Promise<boolea
   }
 }
 
+function resolveAgentId(ctx: { agentId?: string; sessionKey?: string }): string | undefined {
+  if (ctx.agentId) return ctx.agentId;
+  // sessionKey shape: "agent:<id>:<channel>:..." — same parse memory-core uses internally.
+  const parts = ctx.sessionKey?.split(":");
+  if (parts && parts[0] === "agent" && parts[1]) return parts[1];
+  return undefined;
+}
+
 function extractUserTexts(messages: unknown[]): string[] {
   const texts: string[] = [];
   for (const msg of messages) {
@@ -185,33 +194,36 @@ const memoryAutoRecallPlugin = {
 
       if (event.prompt.includes("<relevant-memories>")) return;
 
-      try {
-        const tool = api.runtime.tools.createMemorySearchTool({
-          config: api.config,
-          agentSessionKey: ctx.sessionKey,
-        });
-        if (!tool) return;
+      const agentId = resolveAgentId(ctx);
+      if (!agentId) return;
 
-        const result = await tool.execute("auto-recall", {
-          query: event.prompt,
+      try {
+        const { manager, error } = await getActiveMemorySearchManager({
+          cfg: api.config,
+          agentId,
+        });
+        if (!manager) {
+          if (error) api.logger.warn?.(`memory-auto-recall: search manager unavailable: ${error}`);
+          return;
+        }
+
+        const results = await manager.search(event.prompt, {
           maxResults: cfg.maxResults,
           minScore: cfg.minScore,
+          sessionKey: ctx.sessionKey,
         });
+        if (!results || results.length === 0) return;
 
-        const textBlock = result?.content?.find(
-          (b: { type: string }) => b.type === "text",
-        ) as { text?: string } | undefined;
-        if (!textBlock?.text) return;
+        const memories: MemorySnippet[] = results.map((r) => ({
+          path: r.path,
+          snippet: r.snippet,
+          score: r.score,
+          source: r.source,
+        }));
 
-        const data = JSON.parse(textBlock.text) as {
-          results?: MemorySnippet[];
-          disabled?: boolean;
-        };
-        if (data.disabled || !data.results || data.results.length === 0) return;
-
-        const block = formatMemoriesBlock(data.results, cfg.showScore);
+        const block = formatMemoriesBlock(memories, cfg.showScore);
         api.logger.info?.(
-          `memory-auto-recall: injecting ${data.results.length} memories (${block.length} chars)`,
+          `memory-auto-recall: injecting ${memories.length} memories (${block.length} chars)`,
         );
         return { prependContext: block };
       } catch (err) {
